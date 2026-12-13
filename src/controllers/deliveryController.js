@@ -1,6 +1,54 @@
-import prisma from "../config/db.js"; // Adjust path to your Prisma client instance
+import prisma from "../config/db.js";
+export const ACTIVE_STATUSES = ["PENDING", "PREPARING", "OUT_FOR_DELIVERY"];
 import { getDeliveryFee, roundMoney } from "../utils/deliveryFee.js"; // NEW
-// Utility to generate a human-readable order number (e.g., TK-20261004-9B3F)
+
+const TRANSITIONS = {
+  PENDING: ["PREPARING", "CANCELLED"],
+  PREPARING: ["OUT_FOR_DELIVERY", "CANCELLED"],
+  OUT_FOR_DELIVERY: ["DELIVERED", "CANCELLED"],
+  DELIVERED: [],
+  CANCELLED: [],
+};
+
+const MAX_MEDIUM_LENGTH = 60;
+const MAX_DELIVERY_FEE = 500;
+
+function cleanMediumName(raw) {
+  if (raw === undefined || raw === null) return null;
+  const text = String(raw).replace(/\s+/g, " ").trim();
+  if (text === "") return null;
+  return text.length > MAX_MEDIUM_LENGTH ? "TOO_LONG" : text;
+}
+
+function parseDeliveryFee(raw) {
+  // Undefined means the caller didn't send a fee field at all
+  if (raw === undefined) return { provided: false, value: null };
+  // Empty string or null means blank -> free delivery (0)
+  if (raw === null || String(raw).trim() === "") {
+    return { provided: true, value: 0 };
+  }
+  const num = Number(String(raw).replace(",", "."));
+  if (!Number.isFinite(num) || num < 0 || num > MAX_DELIVERY_FEE) {
+    return {
+      provided: true,
+      error: `Delivery fee must be between €0 and €${MAX_DELIVERY_FEE}.`,
+    };
+  }
+  return { provided: true, value: Math.round(num * 100) / 100 };
+}
+
+async function useExistingSpelling(name) {
+  const rows = await prisma.deliveryOrder.findMany({
+    where: { deliveryMedium: { not: null } },
+    distinct: ["deliveryMedium"],
+    select: { deliveryMedium: true },
+  });
+  const match = rows.find(
+    (r) => r.deliveryMedium.toLowerCase() === name.toLowerCase(),
+  );
+  return match ? match.deliveryMedium : name;
+}
+
 const generateOrderNumber = () => {
   const dateStr = new Date().toISOString().slice(0, 10).replace(/-/g, "");
   const randomStr = Math.random().toString(36).substring(2, 6).toUpperCase();
@@ -64,7 +112,7 @@ export const createDeliveryOrder = async (req, res) => {
     });
 
     const settings = await prisma.settings.findUnique({ where: { id: 1 } });
-    const deliveryFee = getDeliveryFee(settings);
+    const deliveryFee = null;
 
     // Create the order and items in a single transaction
     const newOrder = await prisma.deliveryOrder.create({
@@ -105,73 +153,172 @@ export const createDeliveryOrder = async (req, res) => {
   }
 };
 
-// 2. Get All Delivery Orders (Admin)
-export const getAllDeliveryOrders = async (req, res) => {
+export const getDeliveryBoard = async (req, res) => {
   try {
-    const { status } = req.query;
-    const whereClause = status ? { status } : {};
+    const since = new Date(Date.now() - 24 * 60 * 60 * 1000);
 
     const orders = await prisma.deliveryOrder.findMany({
-      where: whereClause,
-      include: {
-        items: true,
+      where: {
+        OR: [
+          { status: { in: ACTIVE_STATUSES } },
+          { createdAt: { gte: since } },
+        ],
       },
-      orderBy: {
-        createdAt: "desc",
-      },
+      include: { items: true },
+      orderBy: { createdAt: "desc" },
+      take: 200,
     });
 
-    return res.status(200).json({
+    return res.json({
       success: true,
       data: orders,
+      serverTime: new Date().toISOString(),
     });
   } catch (error) {
-    console.error("Get All Delivery Orders Error:", error);
-    return res.status(500).json({
-      success: false,
-      message: "Failed to retrieve delivery orders.",
-    });
+    console.error("Get Delivery Board Error:", error);
+    return res
+      .status(500)
+      .json({ success: false, message: "Could not load delivery orders." });
   }
 };
 
-// 3. Update Delivery Order Status (Admin)
-export const updateDeliveryStatus = async (req, res) => {
+export const getDeliveryMediums = async (req, res) => {
+  try {
+    const rows = await prisma.deliveryOrder.groupBy({
+      by: ["deliveryMedium"],
+      where: { deliveryMedium: { not: null } },
+      _count: { _all: true },
+      _max: { createdAt: true },
+    });
+
+    const data = rows
+      .filter((r) => r.deliveryMedium)
+      .sort((a, b) => b._max.createdAt - a._max.createdAt)
+      .map((r) => ({
+        name: r.deliveryMedium,
+        count: r._count._all,
+        lastUsedAt: r._max.createdAt,
+      }));
+
+    return res.json({ success: true, data });
+  } catch (error) {
+    console.error("Get Delivery Mediums Error:", error);
+    return res
+      .status(500)
+      .json({ success: false, message: "Could not load delivery options." });
+  }
+};
+
+// PATCH /api/delivery/admin/orders/:id/status
+// Body: { status, cancelReason?, deliveryMedium?, deliveryFee? }
+export const updateDeliveryOrderStatus = async (req, res) => {
   try {
     const { id } = req.params;
-    const { status } = req.body;
+    const { status, cancelReason, deliveryMedium, deliveryFee } = req.body;
 
-    const validStatuses = [
-      "PENDING",
-      "CONFIRMED",
-      "PREPARING",
-      "OUT_FOR_DELIVERY",
-      "DELIVERED",
-      "CANCELLED",
-    ];
+    if (!Object.keys(TRANSITIONS).includes(status)) {
+      return res
+        .status(400)
+        .json({ success: false, message: "Invalid status." });
+    }
+    if (cancelReason !== undefined && String(cancelReason).length > 300) {
+      return res
+        .status(400)
+        .json({ success: false, message: "Cancel reason is too long." });
+    }
 
-    if (!validStatuses.includes(status)) {
+    const cleaned = cleanMediumName(deliveryMedium);
+    if (cleaned === "TOO_LONG") {
       return res.status(400).json({
         success: false,
-        message: "Invalid delivery status value.",
+        message: `The delivery name must be ${MAX_MEDIUM_LENGTH} characters or fewer.`,
       });
     }
 
-    const updatedOrder = await prisma.deliveryOrder.update({
+    const parsedFee = parseDeliveryFee(deliveryFee);
+    if (parsedFee.error) {
+      return res.status(400).json({ success: false, message: parsedFee.error });
+    }
+
+    const order = await prisma.deliveryOrder.findUnique({
       where: { id },
-      data: { status },
+      include: { items: true },
+    });
+    if (!order) {
+      return res
+        .status(404)
+        .json({ success: false, message: "Order not found." });
+    }
+
+    if (!TRANSITIONS[order.status]?.includes(status)) {
+      return res.status(409).json({
+        success: false,
+        message: `This order is already "${order.status}", so it cannot be changed to "${status}".`,
+      });
+    }
+
+    let medium;
+    if (status === "OUT_FOR_DELIVERY") {
+      medium = cleaned
+        ? await useExistingSpelling(cleaned)
+        : order.deliveryMedium;
+      if (!medium) {
+        return res.status(400).json({
+          success: false,
+          message:
+            "Choose who delivers this order (a rider or a delivery service).",
+        });
+      }
+    }
+
+    // Calculate fee & total price when accepting or dispatching
+    const feeUpdate = {};
+    if (status === "PREPARING" || status === "OUT_FOR_DELIVERY") {
+      const effectiveFee = parsedFee.provided
+        ? parsedFee.value
+        : Number(order.deliveryFee ?? 0);
+
+      // Use menuTotal if populated, otherwise sum line items safely
+      const itemsSum = order.items.reduce(
+        (sum, item) => sum + item.unitPrice * item.quantity,
+        0,
+      );
+      const foodTotal = order.menuTotal > 0 ? order.menuTotal : itemsSum;
+
+      feeUpdate.menuTotal = Math.round(foodTotal * 100) / 100;
+      feeUpdate.deliveryFee = effectiveFee;
+      feeUpdate.totalPrice = Math.round((foodTotal + effectiveFee) * 100) / 100;
+    }
+
+    const result = await prisma.deliveryOrder.updateMany({
+      where: { id, status: order.status },
+      data: {
+        status,
+        ...feeUpdate,
+        ...(status === "OUT_FOR_DELIVERY" ? { deliveryMedium: medium } : {}),
+        ...(status === "DELIVERED" ? { deliveredAt: new Date() } : {}),
+        ...(status === "CANCELLED" && { updatedAt: new Date() }),
+      },
+    });
+
+    if (result.count === 0) {
+      return res.status(409).json({
+        success: false,
+        message:
+          "Someone else just updated this order. Refresh to see the latest status.",
+      });
+    }
+
+    const updated = await prisma.deliveryOrder.findUnique({
+      where: { id },
       include: { items: true },
     });
 
-    return res.status(200).json({
-      success: true,
-      message: "Status updated successfully.",
-      data: updatedOrder,
-    });
+    return res.json({ success: true, data: updated });
   } catch (error) {
-    console.error("Update Status Error:", error);
-    return res.status(500).json({
-      success: false,
-      message: "Failed to update order status.",
-    });
+    console.error("Update Delivery Order Status Error:", error);
+    return res
+      .status(500)
+      .json({ success: false, message: "Could not update the order." });
   }
 };

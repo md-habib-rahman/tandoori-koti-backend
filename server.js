@@ -12,10 +12,14 @@ import { publicHeroRoutes, adminHeroRoutes } from "./src/routes/heroRoutes.js";
 import { instagramRouter, reviewRouter } from "./src/routes/reviewRoutes.js";
 import settingsRoutes from "./src/routes/settingsRoutes.js";
 import userRoutes from "./src/routes/userRoutes.js";
+import showcaseRoutes from "./src/routes/menuShowcaseRoutes.js";
+import featuredMenuRoutes from "./src/routes/featuredMenuRoutes.js";
+import menuCategoryRoutes from "./src/routes/menuCategoryRoutes.js";
+import buffetSetRoutes from "./src/routes/buffetSetRoutes.js";
 
 const app = express();
 //clean up buffet menu
-startBuffetCleanupCron();
+// startBuffetCleanupCron();
 
 app.use(
   cors({
@@ -51,6 +55,10 @@ app.use("/api/reviews", reviewRouter);
 app.use("/api/instagram", instagramRouter);
 app.use("/api/settings", settingsRoutes);
 app.use("/api/users", userRoutes);
+app.use("/api/menu/showcase", showcaseRoutes);
+app.use("/api/menu/featured", featuredMenuRoutes);
+app.use("/api/menu/categories", menuCategoryRoutes);
+app.use("/api/menu/buffet-sets", buffetSetRoutes);
 
 app.get("/", (req, res) => {
   res.json({

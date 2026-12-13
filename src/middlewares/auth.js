@@ -31,6 +31,8 @@ export async function loadUser(req, res, next) {
         .json({ error: "Your account is inactive. Contact an administrator." });
 
     req.user = user;
+
+    // console.log(user);
     next();
   } catch (err) {
     console.error(err);

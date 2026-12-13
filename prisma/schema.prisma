@@ -1,6 +1,7 @@
 generator client {
-    provider = "prisma-client-js"
-    output   = "../generated/prisma"
+    provider        = "prisma-client-js"
+    output          = "../generated/prisma"
+    previewFeatures = ["partialIndexes"]
 }
 
 datasource db {
@@ -46,35 +47,108 @@ model ContactMessage {
     @@index([status, createdAt(sort: Desc)])
 }
 
-model RegularMenu {
-    id            String @id @default(uuid())
-    categoryFi    String // e.g. "Alkuruoat"
-    categoryEn    String // e.g. "Starters"
-    nameFi        String // e.g. "Voi Kana"
-    nameEn        String // e.g. "Butter Chicken"
-    preparationFi String // Finnish ingredients/description
-    preparationEn String // English ingredients/description
+model MenuCategory {
+    id          String        @id @default(cuid())
+    slug        String
+    nameEn      String
+    nameFi      String
+    sortOrder   Int           @default(0)
+    isActive    Boolean       @default(true)
+    dishes      RegularMenu[]
+    createdAt   DateTime      @default(now())
+    updatedAt   DateTime      @updatedAt
+    deletedAt   DateTime?
+    deletedById String?
 
-    // Story fields for the dish history / origin
+    @@unique([slug], where: raw("\"deletedAt\" IS NULL"))
+    @@unique([nameEn], where: raw("\"deletedAt\" IS NULL"))
+    @@unique([nameFi], where: raw("\"deletedAt\" IS NULL"))
+    @@index([deletedAt, isActive, sortOrder])
+    @@map("menu_categories")
+}
+
+model RegularMenu {
+    id            String        @id @default(uuid())
+    categoryId    String?
+    category      MenuCategory? @relation(fields: [categoryId], references: [id], onDelete: SetNull)
+    categoryFi    String
+    categoryEn    String
+    nameFi        String
+    nameEn        String
+    preparationFi String
+    preparationEn String
+
     storyFi String? @db.Text
     storyEn String? @db.Text
 
-    price     Float
-    imageUrl  String
-    createdAt DateTime @default(now())
-    updatedAt DateTime @updatedAt
+    price       Float
+    imageUrl    String
+    createdAt   DateTime  @default(now())
+    updatedAt   DateTime  @updatedAt
+    deletedAt   DateTime?
+    deletedById String?
 
     isChefPick    Boolean @default(false)
-    chefPickOrder Int? // position in the section, 1 = first
-    chefTagEn     String? // small badge, for example "House signature"
-    chefTagFi     String? // for example "Talon suosikki"
+    chefPickOrder Int?
+    chefTagEn     String?
+    chefTagFi     String?
 
-    servings       Int? // how many people the dish serves, for example 2
-    portionLabelEn String? // portion size, for example "6 pcs" or "300 g"
-    portionLabelFi String? // for example "6 kpl" or "300 g"
+    servings       Int?
+    portionLabelEn String?
+    portionLabelFi String?
 
     buffetMenus        BuffetMenu[]
+    buffetSets         BuffetSet[]
     deliveryOrderItems DeliveryOrderItem[]
+
+    buffetSetDayId    String?
+    featuredMenuItems FeaturedMenuItem[]
+
+    @@index([deletedAt, categoryId])
+    @@index([deletedAt, isChefPick, chefPickOrder])
+}
+
+model MenuShowcaseSection {
+    id          String             @id @default(cuid())
+    slug        String
+    tagEn       String
+    tagFi       String
+    titleEn     String
+    titleFi     String
+    descEn      String             @db.Text
+    descFi      String             @db.Text
+    imageUrl    String
+    altEn       String             @default("")
+    altFi       String             @default("")
+    sortOrder   Int                @default(0)
+    isActive    Boolean            @default(true)
+    items       MenuShowcaseItem[]
+    createdAt   DateTime           @default(now())
+    updatedAt   DateTime           @updatedAt
+    deletedAt   DateTime?
+    deletedById String?
+
+    @@unique([slug], where: raw("\"deletedAt\" IS NULL"))
+    @@index([deletedAt, isActive, sortOrder])
+    @@map("menu_showcase_sections")
+}
+
+model FeaturedMenuCategory {
+    id          String             @id @default(cuid())
+    slug        String
+    nameEn      String
+    nameFi      String
+    sortOrder   Int                @default(0)
+    isActive    Boolean            @default(true)
+    items       FeaturedMenuItem[]
+    createdAt   DateTime           @default(now())
+    updatedAt   DateTime           @updatedAt
+    deletedAt   DateTime?
+    deletedById String?
+
+    @@unique([slug], where: raw("\"deletedAt\" IS NULL"))
+    @@index([deletedAt, isActive, sortOrder])
+    @@map("featured_menu_categories")
 }
 
 model BuffetMenu {
@@ -86,6 +160,40 @@ model BuffetMenu {
 
     // Linked directly to dishes added from the Add New Dish page
     dishes RegularMenu[]
+}
+
+// ==========================================
+// ROTATING BUFFET & WEEKEND SPECIAL MODELS
+// ==========================================
+
+enum BuffetSetType {
+    ROTATING // Monday to Saturday rotating sets (Set 1, Set 2, Set 3...)
+    WEEKEND_SPECIAL // Sunday-only special buffet menu
+}
+
+model BuffetSet {
+    id            String        @id @default(cuid())
+    type          BuffetSetType @default(ROTATING)
+    nameEn        String // e.g., "Set 1" or "Sunday Special Buffet"
+    nameFi        String // e.g., "Setti 1" or "Sunnuntain erikoisbuffet"
+    rotationOrder Int           @default(1) // 1 = Set 1, 2 = Set 2, 3 = Set 3
+    isActive      Boolean       @default(true)
+    dishes        RegularMenu[] // Single dish list for the whole set
+    createdAt     DateTime      @default(now())
+    updatedAt     DateTime      @updatedAt
+    deletedAt     DateTime?
+    deletedById   String?
+
+    @@index([deletedAt, type, isActive, rotationOrder])
+    @@map("buffet_sets")
+}
+
+model BuffetRotationConfig {
+    id               String   @id @default("default")
+    anchorMondayDate DateTime // Monday date of the week when Set 1 starts
+    updatedAt        DateTime @updatedAt
+
+    @@map("buffet_rotation_config")
 }
 
 enum ReservationStatus {
@@ -195,19 +303,20 @@ model HeroBand {
 }
 
 model Settings {
-    id                  Int     @id @default(1)
-    isDeliveryFee       Boolean @default(false)
-    isEnableDelivery    Boolean @default(false)
-    deliveryFee         Float?
-    isVat               Boolean @default(false)
-    VatAmount           Float?
-    isTax               Boolean @default(false)
-    taxAmount           Float?
-    isServiceCharge     Boolean @default(false)
-    serviceChargeAmount Float?
-    lunchBuffetPrice    Float?
-    lunchChildPrice     Float?
-    luchTakewayPrice    Float?
+    id                      Int     @id @default(1)
+    isDeliveryFee           Boolean @default(false)
+    isEnableDelivery        Boolean @default(false)
+    deliveryFee             Float?
+    isVat                   Boolean @default(false)
+    VatAmount               Float?
+    isTax                   Boolean @default(false)
+    taxAmount               Float?
+    isServiceCharge         Boolean @default(false)
+    serviceChargeAmount     Float?
+    lunchBuffetPrice        Float?
+    lunchChildPrice         Float?
+    luchTakewayPrice        Float?
+    lunchBuffetPriceWeekend Float?
 
     @@map("settings")
 }
@@ -249,4 +358,43 @@ model InstagramPhoto {
     updatedAt DateTime @updatedAt
 
     @@index([sortOrder, createdAt])
+}
+
+model MenuShowcaseItem {
+    id        String              @id @default(cuid())
+    sectionId String
+    section   MenuShowcaseSection @relation(fields: [sectionId], references: [id], onDelete: Cascade)
+    nameEn    String
+    nameFi    String
+    descEn    String              @db.Text
+    descFi    String              @db.Text
+    price     Decimal             @db.Decimal(10, 2)
+    featured  Boolean             @default(false)
+    sortOrder Int                 @default(0)
+    createdAt DateTime            @default(now())
+    updatedAt DateTime            @updatedAt
+
+    @@index([sectionId, sortOrder])
+    @@map("menu_showcase_items")
+}
+
+model FeaturedMenuItem {
+    id         String               @id @default(cuid())
+    categoryId String
+    category   FeaturedMenuCategory @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+
+    regularMenuId String?
+    regularMenu   RegularMenu? @relation(fields: [regularMenuId], references: [id], onDelete: SetNull)
+    nameEn        String
+    nameFi        String
+    descEn        String       @db.Text
+    descFi        String       @db.Text
+    price         Decimal      @db.Decimal(10, 2)
+    featured      Boolean      @default(false)
+    sortOrder     Int          @default(0)
+    createdAt     DateTime     @default(now())
+    updatedAt     DateTime     @updatedAt
+
+    @@index([categoryId, sortOrder])
+    @@map("featured_menu_items")
 }

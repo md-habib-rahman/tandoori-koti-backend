@@ -9,7 +9,9 @@ const TRANSITIONS = {
   CANCELLED: [],
 };
 
+const FEE_EDITABLE_STATUSES = ["PENDING", "PREPARING"];
 const MAX_MEDIUM_LENGTH = 60;
+const MAX_DELIVERY_FEE = 500;
 
 function cleanMediumName(raw) {
   if (raw === undefined || raw === null) return null;
@@ -18,7 +20,37 @@ function cleanMediumName(raw) {
   return text.length > MAX_MEDIUM_LENGTH ? "TOO_LONG" : text;
 }
 
-// If "wolt" was typed and "Wolt" was used before, reuse "Wolt", so the report does not split them in two
+function parseDeliveryFee(raw) {
+  if (raw === undefined) return { provided: false, value: null };
+  if (raw === null || String(raw).trim() === "") {
+    return { provided: true, value: 0 };
+  }
+  const num = Number(String(raw).replace(",", "."));
+  if (!Number.isFinite(num) || num < 0 || num > MAX_DELIVERY_FEE) {
+    return {
+      provided: true,
+      error: `Delivery fee must be between €0 and €${MAX_DELIVERY_FEE}.`,
+    };
+  }
+  return { provided: true, value: Math.round(num * 100) / 100 };
+}
+
+function calculateOrderTotals(order, effectiveFee) {
+  const itemsSum = (order.items || []).reduce(
+    (sum, item) =>
+      sum + Number(item.unitPrice || 0) * Number(item.quantity || 0),
+    0,
+  );
+  const foodTotal =
+    Number(order.menuTotal) > 0 ? Number(order.menuTotal) : itemsSum;
+
+  return {
+    menuTotal: Math.round(foodTotal * 100) / 100,
+    deliveryFee: Math.round(effectiveFee * 100) / 100,
+    totalPrice: Math.round((foodTotal + effectiveFee) * 100) / 100,
+  };
+}
+
 async function useExistingSpelling(name) {
   const rows = await prisma.deliveryOrder.findMany({
     where: { deliveryMedium: { not: null } },
@@ -32,7 +64,6 @@ async function useExistingSpelling(name) {
 }
 
 // GET /api/delivery/admin/board
-// Everything the dashboard needs in one call: all open orders, plus anything from the last 24 hours.
 export const getDeliveryBoard = async (req, res) => {
   try {
     const since = new Date(Date.now() - 24 * 60 * 60 * 1000);
@@ -63,7 +94,6 @@ export const getDeliveryBoard = async (req, res) => {
 };
 
 // GET /api/delivery/admin/mediums
-// Every rider or delivery service used before, most recently used first. This feeds the dropdown.
 export const getDeliveryMediums = async (req, res) => {
   try {
     const rows = await prisma.deliveryOrder.groupBy({
@@ -91,13 +121,59 @@ export const getDeliveryMediums = async (req, res) => {
   }
 };
 
+// PATCH /api/delivery/admin/orders/:id/fee
+// Body: { deliveryFee }
+// Saves deliveryFee immediately without requiring a status change
+export const updateDeliveryOrderFee = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { deliveryFee } = req.body;
+
+    const parsedFee = parseDeliveryFee(deliveryFee ?? 0);
+    if (parsedFee.error) {
+      return res.status(400).json({ success: false, message: parsedFee.error });
+    }
+
+    const order = await prisma.deliveryOrder.findUnique({
+      where: { id },
+      include: { items: true },
+    });
+    if (!order) {
+      return res
+        .status(404)
+        .json({ success: false, message: "Order not found." });
+    }
+
+    if (!FEE_EDITABLE_STATUSES.includes(order.status)) {
+      return res.status(409).json({
+        success: false,
+        message: `Delivery fee cannot be edited once an order is "${order.status}".`,
+      });
+    }
+
+    const totals = calculateOrderTotals(order, parsedFee.value);
+
+    const updated = await prisma.deliveryOrder.update({
+      where: { id },
+      data: totals,
+      include: { items: true },
+    });
+
+    return res.json({ success: true, data: updated });
+  } catch (error) {
+    console.error("Update Delivery Fee Error:", error);
+    return res
+      .status(500)
+      .json({ success: false, message: "Could not save delivery fee." });
+  }
+};
+
 // PATCH /api/delivery/admin/orders/:id/status
-// Body: { status, cancelReason?, deliveryMedium? }
-// Moving to OUT_FOR_DELIVERY needs a deliveryMedium (sent now, or already saved on the order).
+// Body: { status, cancelReason?, deliveryMedium?, deliveryFee? }
 export const updateDeliveryOrderStatus = async (req, res) => {
   try {
-    const { id } = req.params; // if your id column is an Int, use Number(req.params.id)
-    const { status, cancelReason, deliveryMedium } = req.body;
+    const { id } = req.params;
+    const { status, cancelReason, deliveryMedium, deliveryFee } = req.body;
 
     if (!Object.keys(TRANSITIONS).includes(status)) {
       return res
@@ -118,7 +194,15 @@ export const updateDeliveryOrderStatus = async (req, res) => {
       });
     }
 
-    const order = await prisma.deliveryOrder.findUnique({ where: { id } });
+    const parsedFee = parseDeliveryFee(deliveryFee);
+    if (parsedFee.error) {
+      return res.status(400).json({ success: false, message: parsedFee.error });
+    }
+
+    const order = await prisma.deliveryOrder.findUnique({
+      where: { id },
+      include: { items: true },
+    });
     if (!order) {
       return res
         .status(404)
@@ -146,11 +230,19 @@ export const updateDeliveryOrderStatus = async (req, res) => {
       }
     }
 
-    // Only update if nobody else changed the order in the meantime (two staff, two devices)
+    let feeUpdate = {};
+    if (status === "PREPARING" || status === "OUT_FOR_DELIVERY") {
+      const effectiveFee = parsedFee.provided
+        ? parsedFee.value
+        : Number(order.deliveryFee ?? 0);
+      feeUpdate = calculateOrderTotals(order, effectiveFee);
+    }
+
     const result = await prisma.deliveryOrder.updateMany({
       where: { id, status: order.status },
       data: {
         status,
+        ...feeUpdate,
         ...(status === "OUT_FOR_DELIVERY" ? { deliveryMedium: medium } : {}),
         ...(status === "DELIVERED" ? { deliveredAt: new Date() } : {}),
         ...(status === "CANCELLED" && { updatedAt: new Date() }),
