@@ -15,15 +15,15 @@ jobs:
           username: ${{ secrets.VPS_USER }}
           key: ${{ secrets.VPS_SSH_KEY }}
           port: ${{ secrets.VPS_PORT }}
-          script_stop: true
           script: |
-
-            set -ex
-            export NVM_DIR="$HOME/.nvm"
-            [ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh"
+            set -exo pipefail
+            if [ -s "$HOME/.nvm/nvm.sh" ]; then
+              export NVM_DIR="$HOME/.nvm"
+              . "$NVM_DIR/nvm.sh"
+            fi
             export PATH="$PATH:/usr/local/bin:/usr/bin:$HOME/.npm-global/bin"
 
-            cd /var/www/html/tandoori-koti-backend
+            cd /var/www/tandoori-koti/tandoori-koti-backend
             git fetch origin main
             git reset --hard origin/main
             npm ci
