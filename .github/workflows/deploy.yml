@@ -27,7 +27,6 @@ jobs:
             git fetch origin main
             git reset --hard origin/main
             npm ci
-            npx prisma generate
             npx prisma db push
             npm run build
             pm2 restart tandoori-koti-backend --update-env
