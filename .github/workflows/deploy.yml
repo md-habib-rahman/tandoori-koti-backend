@@ -17,11 +17,13 @@ jobs:
           port: ${{ secrets.VPS_PORT }}
           script_stop: true
           script: |
+
+            set -ex
             export NVM_DIR="$HOME/.nvm"
             [ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh"
             export PATH="$PATH:/usr/local/bin:/usr/bin:$HOME/.npm-global/bin"
 
-            cd /var/www/html/tandoori-koti/tandoori-koti-backend
+            cd /var/www/html/tandoori-koti-backend
             git fetch origin main
             git reset --hard origin/main
             npm ci
